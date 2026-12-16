@@ -217,11 +217,17 @@ def command(s):
     return "cd {} && claude --resume {}".format(shlex.quote(s["cwd"]), s["id"])
 
 
+def window_command(s):
+    """update_terminal_cwd 是終端機內建的 shell 函式，讓視窗標題顯示正確的資料夾。"""
+    return "cd {} && {{ update_terminal_cwd 2>/dev/null; claude --resume {}; }}".format(
+        shlex.quote(s["cwd"]), s["id"])
+
+
 def open_window(s):
     script = ('on run argv\ntell application "Terminal"\nactivate\n'
               'do script (item 1 of argv)\nend tell\nend run')
     try:
-        r = run("/usr/bin/osascript", "-e", script, command(s), timeout=60)
+        r = run("/usr/bin/osascript", "-e", script, window_command(s), timeout=60)
     except subprocess.TimeoutExpired:
         return "終端機沒有回應，請看看是否有權限視窗等你按「允許」"
     return r.stderr.strip() if r.returncode else ""
