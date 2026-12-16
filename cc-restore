@@ -1,0 +1,346 @@
+#!/usr/bin/python3
+"""cc-restore：重開機後，把原本開著的 Claude Code 對話一次接回來（macOS 內建終端機）。
+
+用法：
+  cc-restore              列出可接回的對話，選了就開
+  cc-restore --list       只列出，不開
+  cc-restore --all        連最近 30 天內關掉的也列出
+  cc-restore --dry-run    選完只印出指令，不真的開視窗
+  cc-restore snapshot     記錄目前開著的對話（背景程式每分鐘執行）
+  cc-restore install      安裝指令與背景程式
+  cc-restore uninstall    移除指令與背景程式（保留紀錄）
+"""
+import fcntl
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+DATA = Path(os.environ.get("CC_RESTORE_DIR") or HOME / ".local/state/cc-restore")
+LABEL = "local.cc-restore.snapshot"
+PLIST = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
+BIN = HOME / ".local/bin/cc-restore"
+DAY = 86400
+SHUTDOWN_GRACE = 300   # 關機時終端機會比背景程式早關，這段時間內消失的都算「被重開機中斷」
+CUTOFF_DAYS = 7
+RECENT_DAYS = 1
+KEEP_DAYS = 30
+LOW_MEMORY = 30
+UUID = re.compile(r"[0-9a-fA-F-]{36}")
+
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True, **kw)
+
+
+def boot_id():
+    return run("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").stdout.strip()
+
+
+def load_json(path):
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def process_start(pid):
+    env = dict(os.environ, TZ="UTC", LC_ALL="C")
+    return run("/bin/ps", "-p", str(pid), "-o", "lstart=", env=env).stdout.split()
+
+
+def transcript(session_id):
+    return next((CLAUDE / "projects").glob("*/" + session_id + ".jsonl"), None)
+
+
+def live_sessions():
+    """目前真的開著的對話：{對話 ID: 資料}。比對啟動時間，避免 pid 被別的程式重用。"""
+    found = []
+    for path in (CLAUDE / "sessions").glob("*.json"):
+        d = load_json(path)
+        sid, pid, cwd = d.get("sessionId"), d.get("pid"), d.get("cwd")
+        if not (isinstance(sid, str) and UUID.fullmatch(sid) and pid and cwd):
+            continue
+        if d.get("kind") not in ("interactive", "bg"):
+            continue
+        started = process_start(pid)
+        if not started or (d.get("procStart") and started != d["procStart"].split()):
+            continue
+        found.append(d)
+    ids = {d["sessionId"] for d in found}
+    result = {}
+    for d in found:
+        job = d.get("parkedJobId")
+        if job:  # 這個視窗只是在看背景對話，背景對話本身另有一筆
+            target = load_json(CLAUDE / "jobs" / str(job) / "state.json").get("sessionId")
+            if target in ids and target != d["sessionId"]:
+                continue
+        result[d["sessionId"]] = {
+            "id": d["sessionId"], "pid": d["pid"], "cwd": d["cwd"],
+            "name": d.get("name") or "", "derived": d.get("nameSource") == "derived",
+        }
+    return result
+
+
+def update(state, live, boot, now):
+    """把這一刻開著的對話併入紀錄（純計算，方便測試）。"""
+    sessions = state.setdefault("sessions", {})
+    boots = state.setdefault("boots", {})
+    pids = {s["pid"]: sid for sid, s in live.items()}
+    for sid, s in list(sessions.items()):
+        # 同一個視窗換了對話（例如 /clear、/resume）：舊的是主動離開，不算中斷
+        replaced = s["boot"] == boot and pids.get(s["pid"], sid) != sid
+        if replaced or now - s["seen"] > KEEP_DAYS * DAY:
+            del sessions[sid]
+    for sid, s in live.items():
+        sessions[sid] = dict(s, seen=now, boot=boot)
+    boots[boot] = now
+    used = {s["boot"] for s in sessions.values()} | {boot}
+    state["boots"] = {b: t for b, t in boots.items() if b in used}
+    return state
+
+
+def classify(state, live, boot, now, show_all=False):
+    """分成（被重開機中斷的, 最近關掉的），新的在前。"""
+    cut, recent = [], []
+    for sid, s in state.get("sessions", {}).items():
+        if sid in live:
+            continue
+        age = now - s["seen"]
+        last = state.get("boots", {}).get(s["boot"], 0)
+        if s["boot"] != boot and s["seen"] >= last - SHUTDOWN_GRACE and age <= CUTOFF_DAYS * DAY:
+            cut.append(s)
+        elif show_all or age <= RECENT_DAYS * DAY:
+            recent.append(s)
+    key = lambda s: -s["seen"]
+    return sorted(cut, key=key), sorted(recent, key=key)
+
+
+def with_state(change):
+    """鎖住紀錄檔再改，避免背景程式同時寫入。"""
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = DATA / "state.json"
+    with open(DATA / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_json(path)
+        change(state)
+        tmp = DATA / "state.json.tmp"
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    return state
+
+
+def snapshot():
+    live = {k: v for k, v in live_sessions().items() if transcript(k)}
+    boot, now = boot_id(), time.time()
+    return with_state(lambda s: update(s, live, boot, now)), live, boot, now
+
+
+def first_prompt(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for _, line in zip(range(60), f):
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") != "user" or d.get("isMeta"):
+                    continue
+                c = (d.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = next((x.get("text") for x in c if isinstance(x, dict) and x.get("type") == "text"), None)
+                if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
+                    return c
+    except OSError:
+        pass
+    return ""
+
+
+def clean(text):
+    text = "".join(" " if unicodedata.category(c)[0] == "C" else c for c in text)
+    return " ".join(text.split())
+
+
+def fit(text, width):
+    """依中文全形寬度裁切並補空白。"""
+    out, used = "", 0
+    for c in text:
+        w = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used + w > width:
+            break
+        out, used = out + c, used + w
+    return out + " " * (width - used)
+
+
+def title(s):
+    if s["derived"] or not s["name"]:
+        path = transcript(s["id"])
+        return clean(first_prompt(path) if path else "") or clean(s["name"]) or s["id"][:8]
+    return clean(s["name"])
+
+
+def free_memory():
+    m = re.search(r"percentage:\s*(\d+)%", run("/usr/bin/memory_pressure", "-Q").stdout)
+    return int(m.group(1)) if m else None
+
+
+def parse_choice(text, count):
+    """回傳（要開的, 要忘掉的）編號；看不懂就丟 ValueError。"""
+    text = unicodedata.normalize("NFKC", text).strip().lower()
+    if text in ("a", "all"):
+        return list(range(1, count + 1)), []
+    picks, drops = [], []
+    for token in re.split(r"[\s,、]+", text):
+        if not token:
+            continue
+        n = int(token)
+        if not 1 <= abs(n) <= count:
+            raise ValueError(token)
+        target = picks if n > 0 else drops
+        if abs(n) not in target:
+            target.append(abs(n))
+    return picks, drops
+
+
+def command(s):
+    return "cd {} && claude --resume {}".format(shlex.quote(s["cwd"]), s["id"])
+
+
+def open_window(s):
+    script = ('on run argv\ntell application "Terminal"\nactivate\n'
+              'do script (item 1 of argv)\nend tell\nend run')
+    try:
+        r = run("/usr/bin/osascript", "-e", script, command(s), timeout=60)
+    except subprocess.TimeoutExpired:
+        return "終端機沒有回應，請看看是否有權限視窗等你按「允許」"
+    return r.stderr.strip() if r.returncode else ""
+
+
+def restore(list_only=False, show_all=False, dry_run=False):
+    state, live, boot, now = snapshot()
+    cut, recent = classify(state, live, boot, now, show_all)
+    cut, recent = ([s for s in g if transcript(s["id"])] for g in (cut, recent))
+    items = cut + recent
+    mem = free_memory()
+    print("目前開著 {} 個對話{}".format(len(live), "，剩餘記憶體 {}%".format(mem) if mem is not None else ""))
+    if not items:
+        print("沒有需要接回的對話。")
+        return 0
+    n = 0
+    for heading, group in (("重開機前開著的", cut), ("最近關掉的", recent)):
+        if group:
+            print("\n" + heading)
+        for s in group:
+            n += 1
+            when = time.strftime("%m-%d %H:%M", time.localtime(s["seen"]))
+            note = "" if os.path.isdir(s["cwd"]) else "  ← 找不到資料夾（硬碟沒接上？）"
+            print("{:>3}. {} {} {}{}".format(n, fit(title(s), 30), fit(clean(Path(s["cwd"]).name), 24), when, note))
+    if list_only:
+        return 0
+    if mem is not None and mem < LOW_MEMORY:
+        print("\n注意：剩餘記憶體低於 {}%，建議先關掉一些程式，或一次只開一個。".format(LOW_MEMORY))
+    print("\n輸入編號開啟（例如 1 3）；a＝全部；-2＝從清單移除第 2 個；直接按 Enter＝取消")
+    while True:
+        try:
+            picks, drops = parse_choice(input("> "), len(items))
+            break
+        except ValueError:
+            print("看不懂，請輸入清單上的編號，例如 1 3")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+    if drops and not dry_run:
+        with_state(lambda st: [st["sessions"].pop(items[i - 1]["id"], None) for i in drops])
+        print("已從清單移除 {} 個（對話紀錄還在）。".format(len(drops)))
+    failed = 0
+    for i in picks:
+        s = items[i - 1]
+        if not os.path.isdir(s["cwd"]):
+            print("略過 {}：找不到 {}".format(title(s), s["cwd"]))
+            failed += 1
+        elif dry_run:
+            print(command(s))
+        else:
+            error = open_window(s)
+            if error:
+                print("開啟失敗：{}\n可以自己貼上：{}".format(error, command(s)))
+                failed += 1
+            else:
+                print("已開啟：" + fit(title(s), 40).rstrip())
+                time.sleep(1)
+    return 1 if failed else 0
+
+
+def launchctl(*args):
+    return run("/bin/launchctl", *args)
+
+
+def install():
+    BIN.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve()
+    if source != BIN.resolve():
+        shutil.copyfile(str(source), str(BIN))
+    BIN.chmod(0o755)
+    env = {k: os.environ[k] for k in ("CLAUDE_CONFIG_DIR", "CC_RESTORE_DIR") if os.environ.get(k)}
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": ["/usr/bin/python3", str(BIN), "snapshot"],
+        "StartInterval": 60, "RunAtLoad": True, "ProcessType": "Background",
+        "EnvironmentVariables": env, "StandardErrorPath": str(DATA / "error.log"),
+    }))
+    domain = "gui/{}".format(os.getuid())
+    launchctl("bootout", domain + "/" + LABEL)
+    for _ in range(5):
+        r = launchctl("bootstrap", domain, str(PLIST))
+        if r.returncode == 0:
+            break
+        time.sleep(1)
+    else:
+        print("背景程式啟動失敗：" + r.stderr.strip())
+        return 1
+    print("安裝完成：{}\n背景每分鐘記錄一次，重開機後輸入 cc-restore 即可。".format(BIN))
+    if str(BIN.parent) not in os.environ.get("PATH", "").split(":"):
+        print("提醒：{} 不在 PATH 裡，請先加進去。".format(BIN.parent))
+    return 0
+
+
+def uninstall():
+    launchctl("bootout", "gui/{}/{}".format(os.getuid(), LABEL))
+    for path in (PLIST, BIN):
+        if path.exists():
+            path.unlink()
+    print("已移除。紀錄還留在 {}，不需要可自行刪除。".format(DATA))
+    return 0
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if argv == ["snapshot"]:
+        snapshot()
+        return 0
+    if argv == ["install"]:
+        return install()
+    if argv == ["uninstall"]:
+        return uninstall()
+    if set(argv) - {"--list", "--all", "--dry-run"}:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return restore("--list" in argv, "--all" in argv, "--dry-run" in argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
