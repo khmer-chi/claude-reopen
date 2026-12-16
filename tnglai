@@ -1,14 +1,14 @@
 #!/usr/bin/python3
-"""cc-restore：重開機後，把原本開著的 Claude Code 對話一次接回來（macOS 內建終端機）。
+"""tnglai：重開機後，把原本開著的 Claude Code 對話一次接回來（macOS 內建終端機）。
 
 用法：
-  cc-restore              列出可接回的對話，選了就開
-  cc-restore --list       只列出，不開
-  cc-restore --all        連最近 30 天內關掉的也列出
-  cc-restore --dry-run    選完只印出指令，不真的開視窗
-  cc-restore snapshot     記錄目前開著的對話（背景程式每分鐘執行）
-  cc-restore install      安裝指令與背景程式
-  cc-restore uninstall    移除指令與背景程式（保留紀錄）
+  tnglai              列出可接回的對話，選了就開
+  tnglai --list       只列出，不開
+  tnglai --all        連最近 30 天內關掉的也列出
+  tnglai --dry-run    選完只印出指令，不真的開視窗
+  tnglai snapshot     記錄目前開著的對話（背景程式每分鐘執行）
+  tnglai install      安裝指令與背景程式
+  tnglai uninstall    移除指令與背景程式（保留紀錄）
 """
 import fcntl
 import json
@@ -26,10 +26,10 @@ from urllib.parse import quote
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
-DATA = Path(os.environ.get("CC_RESTORE_DIR") or HOME / ".local/state/cc-restore")
-LABEL = "local.cc-restore.snapshot"
+DATA = Path(os.environ.get("TNGLAI_DIR") or HOME / ".local/state/tnglai")
+LABEL = "local.tnglai.snapshot"
 PLIST = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
-BIN = HOME / ".local/bin/cc-restore"
+BIN = HOME / ".local/bin/tnglai"
 DAY = 86400
 SHUTDOWN_GRACE = 300   # 關機時終端機會比背景程式早關，這段時間內消失的都算「被重開機中斷」
 CUTOFF_DAYS = 7
@@ -222,7 +222,7 @@ def helper():
     """隔一層小 shell 啟動 claude，並用環境變數傳 ID，視窗標題才不會出現一長串 ID。"""
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     path, tmp = DATA / "resume", DATA / "resume.tmp"
-    tmp.write_text('#!/bin/sh\nid=$CC_RESTORE_ID\nunset CC_RESTORE_ID\nclaude --resume "$id"\nexit $?\n')
+    tmp.write_text('#!/bin/sh\nid=$TNGLAI_ID\nunset TNGLAI_ID\nclaude --resume "$id"\nexit $?\n')
     tmp.chmod(0o755)
     tmp.replace(path)
     return str(path)
@@ -230,7 +230,7 @@ def helper():
 
 def window_command(s):
     """update_terminal_cwd 是終端機內建的 shell 函式，讓視窗標題顯示正確的資料夾。"""
-    return "cd {} && {{ update_terminal_cwd 2>/dev/null; CC_RESTORE_ID={} {}; }}".format(
+    return "cd {} && {{ update_terminal_cwd 2>/dev/null; TNGLAI_ID={} {}; }}".format(
         shlex.quote(s["cwd"]), s["id"], shlex.quote(helper()))
 
 
@@ -254,7 +254,7 @@ def resume_here(s):
         sys.stdout.write("\033]7;file://{}{}\a".format(os.uname().nodename, quote(s["cwd"])))
         sys.stdout.flush()
         path = helper()
-        os.execve(path, [path], dict(os.environ, PWD=s["cwd"], CC_RESTORE_ID=s["id"]))
+        os.execve(path, [path], dict(os.environ, PWD=s["cwd"], TNGLAI_ID=s["id"]))
     except OSError as e:
         return str(e)
 
@@ -333,7 +333,7 @@ def install():
     if source != BIN.resolve():
         shutil.copyfile(str(source), str(BIN))
     BIN.chmod(0o755)
-    env = {k: os.environ[k] for k in ("CLAUDE_CONFIG_DIR", "CC_RESTORE_DIR") if os.environ.get(k)}
+    env = {k: os.environ[k] for k in ("CLAUDE_CONFIG_DIR", "TNGLAI_DIR") if os.environ.get(k)}
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     PLIST.parent.mkdir(parents=True, exist_ok=True)
     PLIST.write_bytes(plistlib.dumps({
@@ -351,7 +351,7 @@ def install():
     else:
         print("背景程式啟動失敗：" + r.stderr.strip())
         return 1
-    print("安裝完成：{}\n背景每分鐘記錄一次，重開機後輸入 cc-restore 即可。".format(BIN))
+    print("安裝完成：{}\n背景每分鐘記錄一次，重開機後輸入 tnglai 即可。".format(BIN))
     if str(BIN.parent) not in os.environ.get("PATH", "").split(":"):
         print("提醒：{} 不在 PATH 裡，請先加進去。".format(BIN.parent))
     return 0
