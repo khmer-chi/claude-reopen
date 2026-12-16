@@ -16,13 +16,15 @@ $ claude-reopen
 
 第一個選的對話會直接開在目前的視窗，其他的各開一個新視窗，都會進到原本的資料夾，用 `claude --resume` 接回。
 
+> 早期版本，尚未經過大量測試。遇到問題歡迎開 issue。
+
 ## 安裝
 
 需要 macOS、Claude Code，以及 `/usr/bin/python3`（Xcode Command Line Tools 內附）。
 
-在這個資料夾裡執行：
-
 ```sh
+git clone https://github.com/khmer-chi/claude-reopen.git
+cd claude-reopen
 ./claude-reopen install
 ```
 
