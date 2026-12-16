@@ -22,6 +22,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -233,6 +234,21 @@ def open_window(s):
     return r.stderr.strip() if r.returncode else ""
 
 
+def resume_here(s):
+    """在目前這個視窗接回；成功的話本程式會直接被 claude 取代，不會返回。"""
+    claude = shutil.which("claude")
+    if not claude:
+        return "找不到 claude 指令"
+    try:
+        os.chdir(s["cwd"])
+        # 告訴終端機目前資料夾，讓視窗標題正確
+        sys.stdout.write("\033]7;file://{}{}\a".format(os.uname().nodename, quote(s["cwd"])))
+        sys.stdout.flush()
+        os.execve(claude, ["claude", "--resume", s["id"]], dict(os.environ, PWD=s["cwd"]))
+    except OSError as e:
+        return str(e)
+
+
 def restore(list_only=False, show_all=False, dry_run=False):
     state, live, boot, now = snapshot()
     cut, recent = classify(state, live, boot, now, show_all)
@@ -270,7 +286,11 @@ def restore(list_only=False, show_all=False, dry_run=False):
         with_state(lambda st: [st["sessions"].pop(items[i - 1]["id"], None) for i in drops])
         print("已從清單移除 {} 個（對話紀錄還在）。".format(len(drops)))
     failed = 0
-    for i in picks:
+    # 第一個選的留到最後，直接用目前的視窗；其他的各開新視窗
+    here = None
+    if not dry_run and sys.stdin.isatty() and sys.stdout.isatty():
+        here = next((i for i in picks if os.path.isdir(items[i - 1]["cwd"])), None)
+    for i in [i for i in picks if i != here]:
         s = items[i - 1]
         if not os.path.isdir(s["cwd"]):
             print("略過 {}：找不到 {}".format(title(s), s["cwd"]))
@@ -285,6 +305,11 @@ def restore(list_only=False, show_all=False, dry_run=False):
             else:
                 print("已開啟：" + fit(title(s), 40).rstrip())
                 time.sleep(1)
+    if here:
+        s = items[here - 1]
+        error = resume_here(s)
+        print("開啟失敗：{}\n可以自己貼上：{}".format(error, command(s)))
+        failed += 1
     return 1 if failed else 0
 
 
