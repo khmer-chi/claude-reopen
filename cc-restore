@@ -218,10 +218,20 @@ def command(s):
     return "cd {} && claude --resume {}".format(shlex.quote(s["cwd"]), s["id"])
 
 
+def helper():
+    """隔一層小 shell 啟動 claude，並用環境變數傳 ID，視窗標題才不會出現一長串 ID。"""
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path, tmp = DATA / "resume", DATA / "resume.tmp"
+    tmp.write_text('#!/bin/sh\nid=$CC_RESTORE_ID\nunset CC_RESTORE_ID\nclaude --resume "$id"\nexit $?\n')
+    tmp.chmod(0o755)
+    tmp.replace(path)
+    return str(path)
+
+
 def window_command(s):
     """update_terminal_cwd 是終端機內建的 shell 函式，讓視窗標題顯示正確的資料夾。"""
-    return "cd {} && {{ update_terminal_cwd 2>/dev/null; claude --resume {}; }}".format(
-        shlex.quote(s["cwd"]), s["id"])
+    return "cd {} && {{ update_terminal_cwd 2>/dev/null; CC_RESTORE_ID={} {}; }}".format(
+        shlex.quote(s["cwd"]), s["id"], shlex.quote(helper()))
 
 
 def open_window(s):
@@ -235,16 +245,16 @@ def open_window(s):
 
 
 def resume_here(s):
-    """在目前這個視窗接回；成功的話本程式會直接被 claude 取代，不會返回。"""
-    claude = shutil.which("claude")
-    if not claude:
+    """在目前這個視窗接回；成功的話本程式會直接被取代，不會返回。"""
+    if not shutil.which("claude"):
         return "找不到 claude 指令"
     try:
         os.chdir(s["cwd"])
         # 告訴終端機目前資料夾，讓視窗標題正確
         sys.stdout.write("\033]7;file://{}{}\a".format(os.uname().nodename, quote(s["cwd"])))
         sys.stdout.flush()
-        os.execve(claude, ["claude", "--resume", s["id"]], dict(os.environ, PWD=s["cwd"]))
+        path = helper()
+        os.execve(path, [path], dict(os.environ, PWD=s["cwd"], CC_RESTORE_ID=s["id"]))
     except OSError as e:
         return str(e)
 
