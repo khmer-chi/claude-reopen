@@ -61,3 +61,7 @@ Claude Code 會在 `~/.claude/sessions/` 登記執行中的對話。背景程式
 ```sh
 /usr/bin/python3 test_claude_reopen.py
 ```
+
+## 授權
+
+[MIT](LICENSE)
