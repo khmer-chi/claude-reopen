@@ -3,7 +3,7 @@ import importlib.util
 import unittest
 from pathlib import Path
 
-loader = importlib.machinery.SourceFileLoader("cc", str(Path(__file__).with_name("tnglai")))
+loader = importlib.machinery.SourceFileLoader("cc", str(Path(__file__).with_name("claude-reopen")))
 cc = importlib.util.module_from_spec(importlib.util.spec_from_loader("cc", loader))
 loader.exec_module(cc)
 

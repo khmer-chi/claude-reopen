@@ -1,11 +1,9 @@
-# tnglai 轉來
-
-台語「轉來」（tńg-lâi），回來的意思。
+# claude-reopen
 
 Mac 重開機後，把原本開著的 Claude Code 對話一次接回來。支援 macOS 內建的「終端機」，中文介面。
 
 ```
-$ tnglai
+$ claude-reopen
 目前開著 0 個對話，剩餘記憶體 54%
 
 重開機前開著的
@@ -25,26 +23,26 @@ $ tnglai
 在這個資料夾裡執行：
 
 ```sh
-./tnglai install
+./claude-reopen install
 ```
 
-會把指令放到 `~/.local/bin`，並註冊一個每分鐘執行一次的 launchd 背景程式。移除用 `tnglai uninstall`。
+會把指令放到 `~/.local/bin`，並註冊一個每分鐘執行一次的 launchd 背景程式。移除用 `claude-reopen uninstall`。
 
 ## 用法
 
 | 指令 | 作用 |
 |---|---|
-| `tnglai` | 列出並選擇要接回的對話 |
-| `tnglai --list` | 只列出 |
-| `tnglai --all` | 連最近 30 天內關掉的也列出 |
-| `tnglai --dry-run` | 只印出指令，不開視窗 |
+| `claude-reopen` | 列出並選擇要接回的對話 |
+| `claude-reopen --list` | 只列出 |
+| `claude-reopen --all` | 連最近 30 天內關掉的也列出 |
+| `claude-reopen --dry-run` | 只印出指令，不開視窗 |
 
 在對話裡用 `/rename` 取名，清單會比較好認。
 
 ## 原理
 
 Claude Code 會在 `~/.claude/sessions/` 登記執行中的對話。背景程式每分鐘把名稱、資料夾、對話 ID 記到
-`~/.local/state/tnglai/`，只存在本機，不會上傳。重開機後比對開機識別碼，就知道哪些是被中斷的。
+`~/.local/state/claude-reopen/`，只存在本機，不會上傳。重開機後比對開機識別碼，就知道哪些是被中斷的。
 
 ## 限制
 
@@ -61,5 +59,5 @@ Claude Code 會在 `~/.claude/sessions/` 登記執行中的對話。背景程式
 ## 測試
 
 ```sh
-/usr/bin/python3 test_tnglai.py
+/usr/bin/python3 test_claude_reopen.py
 ```
